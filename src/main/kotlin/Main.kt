@@ -1,206 +1,134 @@
+// Main.kt
 package org.example
 
-import java.util.PriorityQueue
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.runBlocking
+import org.apache.commons.math3.distribution.NormalDistribution
+import kotlinx.datetime.LocalTime
+import org.apache.commons.math3.stat.inference.TTest
 import kotlin.math.max
+import kotlin.math.sqrt
 
-fun main() {
-    val gen = Generator()
-    val workerConfigs = listOf(10)
-    val repetitions = 1
+fun main() = runBlocking {
+    val fullTemplateDag = createFinancialTemplateDAG()
+    println("Template DAG contains ${fullTemplateDag.getAllTasks().size} tasks.")
+    println("Tasks: ${fullTemplateDag.getAllTasks().map { it.id to it.type }}")
 
-    println("Repetitions per worker config: $repetitions")
-    println()
-
-    workerConfigs.forEach { workersCount ->
-        val workload = gen.generateTypedDemoWorkload(
-            chains = 15,
-            chainLength = 15,
-            workers = workersCount
-        )
-
-        val baselineRuns = mutableListOf<RunResult>()
-        val markovRuns = mutableListOf<RunResult>()
-
-        repeat(repetitions) {
-            baselineRuns += runDiscreteSimulation(
-                tasks = workload.tasks,
-                workersCount = workersCount,
-                useMarkovPredictor = false
-            )
-            markovRuns += runDiscreteSimulation(
-                tasks = workload.tasks,
-                workersCount = workersCount,
-                useMarkovPredictor = true
-            )
-        }
-
-        printSingleRunComparison(workersCount, baselineRuns.first(), markovRuns.first())
-    }
-}
-
-private data class RunResult(
-    val wallElapsedMs: Long,
-    val simulatedTime: Double,
-    val metrics: DispatcherMetrics
-)
-
-private data class CompletionEvent(
-    val finishAt: Double,
-    val workerId: Int,
-    val taskId: Int
-)
-
-private class LocalMarkovPredictor(private val enabled: Boolean) {
-    private val transitions = mutableMapOf<TaskType, MutableMap<TaskType, Int>>()
-
-    fun onTaskCompleted(task: Task, dependents: List<Int>, taskById: Map<Int, Task>) {
-        if (!enabled) return
-        val nextTypes = dependents.mapNotNull { taskById[it]?.type }
-        if (nextTypes.isEmpty()) return
-        val row = transitions.getOrPut(task.type) { mutableMapOf() }
-        nextTypes.forEach { t -> row[t] = (row[t] ?: 0) + 1 }
-    }
-
-    fun predictPrefetchIds(
-        task: Task,
-        completed: Set<Int>,
-        dependents: List<Int>,
-        remainingDeps: Map<Int, Int>,
-        taskById: Map<Int, Task>
-    ): List<Int> {
-        if (!enabled) return emptyList()
-
-        val likelyTypes = transitions[task.type]
-            ?.entries
-            ?.sortedByDescending { it.value }
-            ?.map { it.key }
-            .orEmpty()
-            .toSet()
-
-        val prioritizedDependents = dependents
-            .mapNotNull { taskById[it] }
-            .sortedWith(
-                compareBy<Task>(
-                    { remainingDeps[it.id] ?: Int.MAX_VALUE },
-                    { if (it.type in likelyTypes) 0 else 1 },
-                    { it.id }
-                )
-            )
-            .take(4)
-
-        return prioritizedDependents
-            .flatMap { dependentTask ->
-                dependentTask.dependencies.filter { depId ->
-                    depId != task.id && !completed.contains(depId)
-                }
-            }
-            .distinct()
-            .take(2)
-    }
-}
-
-private fun runDiscreteSimulation(
-    tasks: List<Task>,
-    workersCount: Int,
-    useMarkovPredictor: Boolean
-): RunResult {
-    val store = Store(accessTime = 5, capacity = 500)
-    val taskById = tasks.associateBy { it.id }
-    val remainingDeps = tasks.associate { it.id to it.dependencies.size }.toMutableMap()
-    val dependents = mutableMapOf<Int, MutableList<Int>>()
-    tasks.forEach { t -> t.dependencies.forEach { d -> dependents.getOrPut(d) { mutableListOf() }.add(t.id) } }
-
-    val readyQueue = ArrayDeque(tasks.filter { it.dependencies.isEmpty() }.sortedBy { it.id })
-    val completed = mutableSetOf<Int>()
-    val workerAvailableAt = DoubleArray(workersCount) { 0.0 }
-    val events = PriorityQueue<CompletionEvent>(compareBy { it.finishAt })
-    val predictor = LocalMarkovPredictor(enabled = useMarkovPredictor)
-
-    var simulatedTime = 0.0
-    var fetchMisses = 0
-    var prefetchCount = 0
-    val wallStart = System.currentTimeMillis()
-
-    while (completed.size < tasks.size) {
-        while (readyQueue.isNotEmpty()) {
-            val freeWorker = (0 until workersCount).firstOrNull { workerAvailableAt[it] <= simulatedTime } ?: break
-            val task = readyQueue.removeFirst()
-            if (completed.contains(task.id)) continue
-
-            var loadCost = 0.0
-            for (depId in task.dependencies) {
-                val depTask = taskById[depId] ?: error("Unknown dependency task $depId")
-                val depSize = store.get(depId) ?: run {
-                    fetchMisses++
-                    store.put(depId, depTask.outputSize)
-                    depTask.outputSize
-                }
-                loadCost += store.accessTime * depSize
-            }
-
-            val startAt = max(simulatedTime, workerAvailableAt[freeWorker])
-            val finishAt = startAt + loadCost + task.duration
-            workerAvailableAt[freeWorker] = finishAt
-            events.add(CompletionEvent(finishAt = finishAt, workerId = freeWorker, taskId = task.id))
-        }
-
-        val nextEvent = events.poll() ?: break
-        simulatedTime = nextEvent.finishAt
-        val doneTask = taskById[nextEvent.taskId] ?: error("Unknown completed task ${nextEvent.taskId}")
-        if (!completed.add(doneTask.id)) continue
-
-        store.put(doneTask.id, doneTask.outputSize)
-        val depList = dependents[doneTask.id].orEmpty()
-        depList.forEach { depTaskId ->
-            val rem = (remainingDeps[depTaskId] ?: 0) - 1
-            remainingDeps[depTaskId] = rem
-            if (rem == 0) {
-                taskById[depTaskId]?.let { readyQueue.add(it) }
-            }
-        }
-
-        predictor.onTaskCompleted(doneTask, depList, taskById)
-        val prefetchIds = predictor.predictPrefetchIds(
-            task = doneTask,
-            completed = completed,
-            dependents = depList,
-            remainingDeps = remainingDeps,
-            taskById = taskById
-        )
-        prefetchIds.forEach { depId ->
-            if (!store.contains(depId)) {
-                val depTask = taskById[depId] ?: return@forEach
-                if (depTask.outputSize <= store.getFreeSpace()) {
-                    store.put(depId, depTask.outputSize)
-                    prefetchCount++
-                }
-            }
-        }
-    }
-
-    val wallElapsed = System.currentTimeMillis() - wallStart
-    val metrics = DispatcherMetrics(
-        completed = completed.size,
-        total = tasks.size,
-        prefetchCount = prefetchCount,
-        fetchMissCount = fetchMisses
+    val mcGenerator = MCGenerator(
+        fullDAG = fullTemplateDag,
+        channel = Channel<DAG>(Channel.UNLIMITED),
+        intensityDistribution = { _: LocalTime -> 10.0 },
+        sizeDistribution = {
+            val mean = 3.0
+            val std = sqrt(mean)
+            NormalDistribution(mean, std).sample().toInt().coerceIn(1, fullTemplateDag.getAllTasks().size)
+        },
+        breadthFirst = true,
+        durationSampler = { base -> max(0.1, NormalDistribution(base, base * 0.2).sample()) },
+        inputSizeSampler = { it.coerceAtLeast(1) },
+        outputSizeSampler = { it.coerceAtLeast(1) },
+        transitionProbabilities = transitionProbabilities,
+        useTransitionProbabilities = true
     )
-    return RunResult(wallElapsedMs = wallElapsed, simulatedTime = simulatedTime, metrics = metrics)
+
+    // Интенсивность генерации (задач/минуту) в зависимости от симуляционного времени (сек)
+    val intensityProvider: (Double) -> Double = { simTimeSec ->
+        val minute = simTimeSec / 60.0
+        when {
+            minute < 30 -> 5.0
+            minute < 60 -> 20.0
+            else -> 10.0
+        }
+    }
+
+    val objective = createDynamicObjective(
+        mcGenerator = mcGenerator,
+        intensityProvider = intensityProvider,
+        simDurationMinutes = 1000.0,
+        nRunsPerEval = 3,
+        parallelism = 2
+    )
+
+    val optimizer = SimulatedAnnealingOptimizer(
+        objective = objective,
+        paramSpace = SystemParamSpace(),
+        initialTemperature = 80.0,
+        finalTemperature = 0.5,
+        coolingRate = 0.93,
+        maxIterations = 20
+    )
+
+    val result = optimizer.optimize()
+
+    println("\n=== Optimization result ===")
+    println("Best fetch misses = ${"%.2f".format(result.bestCost)}")
+    println("Best params = ${result.bestParams}")
+
+    val validationResult = runDynamicSimulation(
+        params = result.bestParams,
+        seed = 999,
+        mcGenerator = mcGenerator,
+        intensityProvider = intensityProvider,
+        simDurationMinutes = 60.0
+    )
+    val validationHitRate = if (validationResult.metrics.prefetchCount == 0) 0.0 else validationResult.metrics.prefetchHits.toDouble() / validationResult.metrics.prefetchCount
+    println("Validation run fetch misses = ${"%.2f".format(validationResult.cost)}")
+    println("Validation metrics: completed=${validationResult.metrics.completed}/${validationResult.metrics.total}, " +
+            "fetchMisses=${validationResult.metrics.fetchMissCount}, " +
+            "prefetchCount=${validationResult.metrics.prefetchCount}, " +
+            "prefetchHits=${validationResult.metrics.prefetchHits}, " +
+            "prefetchHitRate=${"%.2f".format(validationHitRate)}")
+
+    runPairedComparison(
+        baseParams = result.bestParams,
+        mcGenerator = mcGenerator,
+        intensityProvider = intensityProvider,
+        simDurationMinutes = 60.0,
+        seeds = 0..4
+    )
+
+    val visualizer = StatisticsVisualizer()
+
+    val noopParams = SystemParams(
+        evictionPolicy = EvictionPolicy.LRU,
+        workersCount = 6,
+        predictorType = PredictorType.NOOP,
+        dispatchStrategy = DispatchStrategy.SMART,
+        cacheCapacity = 1367
+    )
+
+    val noopResults = runMultipleSimulations(noopParams, 30, mcGenerator, intensityProvider)
+    val markovResults = runMultipleSimulations(result.bestParams, 30, mcGenerator, intensityProvider)
+
+    val noopMisses = noopResults.map { it.cost }
+    val markovMisses = markovResults.map { it.cost }
+
+    println("\n=== final stats (N=30) ===")
+    println("NOOP:   mean=${mean(noopMisses).format(2)}, sd=${std(noopMisses).format(2)}")
+    println("MARKOV: mean=${mean(markovMisses).format(2)}, sd=${std(markovMisses).format(2)}")
+
+    val (ciLowNoop, ciHighNoop) = confidenceInterval(noopMisses)
+    val (ciLowMarkov, ciHighMarkov) = confidenceInterval(markovMisses)
+    println("NOOP 95% CI:   [${ciLowNoop.format(2)}, ${ciHighNoop.format(2)}]")
+    println("MARKOV 95% CI: [${ciLowMarkov.format(2)}, ${ciHighMarkov.format(2)}]")
+
+    // Парный t-тест
+    val pValue = pairedTTest(noopMisses, markovMisses)
+    println("Paired t-test p-value = ${"%.4f".format(pValue)}")
+    if (pValue < 0.05) println("Difference is meaningful (p less then 0.05)") else println("Difference is not meaningful (p more then 0.05)")
+
+    visualizer.plotBoxplotComparison(noopMisses, markovMisses)
+    visualizer.plotConfidenceIntervals(
+        means = mapOf("NOOP" to mean(noopMisses), "MARKOV" to mean(markovMisses)),
+        ciLower = mapOf("NOOP" to ciLowNoop, "MARKOV" to ciLowMarkov),
+        ciUpper = mapOf("NOOP" to ciHighNoop, "MARKOV" to ciHighMarkov)
+    )
+
+    saveToCsv(noopMisses, markovMisses, "experiment_results.csv")
 }
 
-private fun printSingleRunComparison(
-    workers: Int,
-    baseline: RunResult,
-    markov: RunResult
-) {
-    println(" Workers: $workers (single run)")
-    println("No predictor sim time   : ${baseline.simulatedTime.format2()}")
-    println("Markov sim time         : ${markov.simulatedTime.format2()}")
-    println("No predictor wall ms    : ${baseline.wallElapsedMs}")
-    println("Markov wall ms          : ${markov.wallElapsedMs}")
-    println("No predictor misses     : ${baseline.metrics.fetchMissCount}")
-    println("Markov misses           : ${markov.metrics.fetchMissCount}")
-    println("Markov prefetches       : ${markov.metrics.prefetchCount}")
-}
 
-private fun Double.format2(): String = String.format("%.2f", this)
+fun pairedTTest(noop: List<Double>, markov: List<Double>): Double {
+    val tTest = TTest()
+    return tTest.pairedTTest(noop.toDoubleArray(), markov.toDoubleArray())
+}

@@ -1,125 +1,102 @@
 package org.example
 
-import kotlinx.datetime.Clock
 import kotlinx.datetime.Instant
-import kotlin.random.Random
 
 class Store(
-    val accessTime: Int = 1,      // время доступа к хранилищу (в условных единицах)
-    val capacity: Int = 1000      // общая ёмкость хранилища
+    val capacity: Int = 1000,
+    private val evictionPolicy: EvictionPolicy = EvictionPolicy.LRU,
+    private val accessStats: StoreAccessStatsCollector? = null
 ) {
-    private val lock = Any()
     private val results = mutableMapOf<Int, StoredResult>()
     private var filledMemory = 0
 
     data class StoredResult(
         val taskId: Int,
         val resultSize: Int,
-        val timestamp: Instant
+        val insertionTime: Instant,
+        val lastAccessTime: Instant,
+        val accessCount: Int
     )
-    fun get(taskId: Int): Int? {
-        synchronized(lock) {
-            val result = results[taskId]
-            return if (result != null) {
-                results[taskId] = result.copy(timestamp = Clock.System.now())
-                result.resultSize
-            } else {
-                null
-            }
-        }
-    }
-    fun put(taskId: Int, resultSize: Int) {
-        synchronized(lock) {
-            if (results.containsKey(taskId)) {
-                val oldSize = results[taskId]!!.resultSize
-                filledMemory -= oldSize
-                results.remove(taskId)
-            }
 
-            if (resultSize > capacity) {
-                println("Warning: Result size $resultSize exceeds capacity $capacity, task $taskId will not be cached")
-                return
-            }
-
-            // Вытесняем старые результаты, пока не освободится место
-            while (resultSize > capacity - filledMemory && results.isNotEmpty()) {
-                removeOldest()
-            }
-
-            if (resultSize <= capacity - filledMemory) {
-                results[taskId] = StoredResult(
-                    taskId = taskId,
-                    resultSize = resultSize,
-                    timestamp = Clock.System.now()
-                )
-                filledMemory += resultSize
-            } else {
-                println("Warning: Cannot cache task $taskId, size $resultSize too large after eviction")
-            }
+    fun get(taskId: Int, simTime: Instant): Int? {
+        val result = results[taskId]
+        return if (result != null) {
+            accessStats?.onReadHit()
+            results[taskId] = result.copy(
+                lastAccessTime = simTime,
+                accessCount = result.accessCount + 1
+            )
+            result.resultSize
+        } else {
+            accessStats?.onReadMissDemand()
+            null
         }
     }
 
-    // Проверка наличия результата в кеше
-    fun contains(taskId: Int): Boolean = synchronized(lock) { results.containsKey(taskId) }
+    fun put(taskId: Int, resultSize: Int, simTime: Instant) {
+        if (results.containsKey(taskId)) {
+            filledMemory -= results[taskId]!!.resultSize
+            results.remove(taskId)
+        }
 
-    // Получение текущего использования памяти
-    fun getUsedMemory(): Int = synchronized(lock) { filledMemory }
+        if (resultSize > capacity) {
+            println("Warning: Result size $resultSize exceeds capacity $capacity, task $taskId will not be cached")
+            return
+        }
 
-    // Получение свободного места
-    fun getFreeSpace(): Int = synchronized(lock) { capacity - filledMemory }
+        while (resultSize > capacity - filledMemory && results.isNotEmpty()) {
+            removeOldest()
+            accessStats?.onEviction(1)
+        }
 
-    // Количество кешированных результатов
-    fun size(): Int = synchronized(lock) { results.size }
+        if (resultSize <= capacity - filledMemory) {
+            results[taskId] = StoredResult(
+                taskId = taskId,
+                resultSize = resultSize,
+                insertionTime = simTime,
+                lastAccessTime = simTime,
+                accessCount = 1
+            )
+            filledMemory += resultSize
+        } else {
+            println("Warning: Cannot cache task $taskId, size $resultSize too large after eviction")
+        }
+    }
 
-    // Очистка кеша
+    fun contains(taskId: Int): Boolean = results.containsKey(taskId)
+    fun getUsedMemory(): Int = filledMemory
+    fun getFreeSpace(): Int = capacity - filledMemory
+    fun size(): Int = results.size
+
     fun clear() {
-        synchronized(lock) {
-            results.clear()
-            filledMemory = 0
-        }
+        results.clear()
+        filledMemory = 0
     }
 
-    // LRU
     private fun removeOldest() {
-        if (results.isEmpty()) return
-
-        var oldestKey: Int? = null
-        var oldestTime: Instant? = null
-
-        for ((key, value) in results) {
-            if (oldestTime == null || value.timestamp < oldestTime) {
-                oldestTime = value.timestamp
-                oldestKey = key
-            }
+        val candidate = when (evictionPolicy) {
+            EvictionPolicy.FIFO -> results.minByOrNull { it.value.insertionTime }
+            EvictionPolicy.LRU -> results.minByOrNull { it.value.lastAccessTime }
+            EvictionPolicy.LFU -> results.minWithOrNull(compareBy({ it.value.accessCount }, { it.value.insertionTime }))
         }
-
-        oldestKey?.let { key ->
-            val value = results[key] ?: return
+        candidate?.let { (key, value) ->
             filledMemory -= value.resultSize
             results.remove(key)
         }
     }
-    // Удаление результата по ID
+
     fun remove(taskId: Int): Boolean {
-        synchronized(lock) {
-            val result = results.remove(taskId)
-            if (result != null) {
-                filledMemory -= result.resultSize
-                return true
-            }
-            return false
-        }
+        val result = results.remove(taskId) ?: return false
+        filledMemory -= result.resultSize
+        return true
     }
 
-    // Статистика использования кеша
-    fun getStats(): CacheStats = synchronized(lock) {
-        CacheStats(
-            storedTasks = results.size,
-            usedMemory = filledMemory,
-            totalCapacity = capacity,
-            utilizationPercent = (filledMemory.toDouble() / capacity) * 100
-        )
-    }
+    fun getStats() = CacheStats(
+        storedTasks = results.size,
+        usedMemory = filledMemory,
+        totalCapacity = capacity,
+        utilizationPercent = if (capacity > 0) (filledMemory.toDouble() / capacity) * 100 else 0.0
+    )
 
     data class CacheStats(
         val storedTasks: Int,
